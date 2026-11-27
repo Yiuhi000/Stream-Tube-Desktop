@@ -434,6 +434,7 @@ impl SettingsPage {
             let credit = match language {
                 AppLanguage::Azerbaijani => "POMI (MrPOMIDOR4EK)",
                 AppLanguage::Russian => "Kushida",
+                AppLanguage::Vietnamese => "YiHiu26",
                 _ => "",
             };
             (name.to_string(), credit.to_string(), selected, language)
