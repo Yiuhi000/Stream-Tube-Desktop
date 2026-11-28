@@ -67,7 +67,7 @@ const COLLAPSED_SIDEBAR_WIDTH: f32 = 88.0;
 pub struct AppHandle(pub WeakEntity<AppView>);
 impl Global for AppHandle {}
 
-fn shortcut_key(key: &str) -> &str {
+pub(crate) fn shortcut_key(key: &str) -> &str {
     // Match the US key positions when the platform reports Russian characters.
     match key {
         "ф" | "Ф" => "a",
@@ -642,6 +642,62 @@ struct SidebarData {
     subs: Vec<store::Subscription>,
 }
 
+// GPUI copies a cached view's hitboxes into frames that reuse it, but not its
+// window-control regions. While a video plays only the player redraws and the
+// cached `AppView` is reused, so the top bar's drag gaps and caption buttons
+// dropped out of the frame: the window couldn't be moved until something
+// redrew the page (#286). The top bar records where its regions are, and
+// `Shell`, which renders every frame, adds them again over it.
+thread_local! {
+    static CONTROL_RECTS: std::cell::RefCell<(Vec<(WindowControlArea, Bounds<Pixels>)>, Vec<(WindowControlArea, Bounds<Pixels>)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Fills its parent and records it as a window-control region for `Shell`.
+fn control_rect(area: WindowControlArea) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let moved = CONTROL_RECTS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.0.push((area, bounds));
+                // `Shell` drew last frame's regions: draw again when they moved
+                let i = r.0.len() - 1;
+                r.1.get(i) != Some(&(area, bounds))
+            });
+            if moved {
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+fn control_overlays() -> Vec<AnyElement> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    CONTROL_RECTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.1 = r.0.clone();
+        r.1.iter()
+            .enumerate()
+            .map(|(i, (area, b))| {
+                div()
+                    .id(("win-area", i))
+                    .absolute()
+                    .left(b.origin.x)
+                    .top(b.origin.y)
+                    .w(b.size.width)
+                    .h(b.size.height)
+                    .window_control_area(*area)
+                    .into_any_element()
+            })
+            .collect()
+    })
+}
+
 /// The window's root. GPUI renders the root view on every frame it draws, and a
 /// view that notifies dirties all views above it, so the players live here, beside
 /// the (cached) `AppView` instead of inside it: a video frame re-renders this thin
@@ -687,6 +743,7 @@ impl Render for Shell {
             .size_full()
             .relative()
             .child(AnyView::from(self.app.clone()).cached(StyleRefinement::default().size_full()))
+            .children(control_overlays())
             .children(main)
             .children(preview)
             .children(mini)
@@ -736,6 +793,9 @@ pub struct AppView {
     yt_playlists: Option<Vec<PlaylistItem>>,
     yt_playlist_session: Option<std::sync::Arc<()>>,
     favorite_membership: Option<FavoriteMembership>,
+    /// account playlists a video was saved to or removed from in the Save dialog,
+    /// by (playlist, video): (saved, request pending)
+    yt_saved: std::collections::HashMap<(String, String), (bool, bool)>,
     dialog_input: Entity<InputState>,
     focus: FocusHandle,
     pending_watch_sync: Option<String>,
@@ -991,6 +1051,7 @@ impl AppView {
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
+            yt_saved: Default::default(),
             dialog_input,
             focus,
             pending_watch_sync: None,
@@ -1266,6 +1327,12 @@ impl AppView {
                                 .text_xs()
                                 .text_color(p.text3)
                                 .child(t("Videos you watch in Stream Tube then show in your YouTube history, and your phone and TV resume them where you stopped. The window uses its own empty profile, which is deleted afterwards.")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text3)
+                                .child(t("If Google says the browser or app may not be secure, use a cookies.txt file exported from a browser where you're signed in.")),
                         ),
                 )
                 .child(
@@ -1480,6 +1547,10 @@ impl AppView {
         crate::ui::slot::clear_slot(cx);
         if cx.global::<UiState>().fullscreen && !matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
             exit_fullscreen(window, cx);
+        }
+        // youtube.com empties the search box when you go back to Home
+        if route == Route::Home && !self.search.read(cx).value().is_empty() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
         let page = build_page(&route, window, cx);
         let old_route = std::mem::replace(&mut self.route, route);
@@ -2334,6 +2405,11 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            // the player's gear menu, like youtube.com: Esc closes it and stays on the video
+            if self.main_view.update(cx, |v, cx| v.close_menu(cx)) || self.mini_view.update(cx, |v, cx| v.close_menu(cx)) {
+                cx.notify();
+                return;
+            }
             if search_focused {
                 self.show_suggestions = false;
                 window.focus(&self.focus, cx);
@@ -3075,6 +3151,9 @@ impl AppView {
                 .shadow_2xl()
                 .border_1()
                 .border_color(p.border)
+                // the cards under the mini player must not get its clicks and hovers
+                // (a click on the video opened the video beneath it instead)
+                .occlude()
                 // the video itself is drawn over this slot by `Shell`
                 .child(div().w_full().h(px(h)).child(crate::ui::slot::slot_canvas(cx.global::<crate::ui::slot::MiniSlot>().0.clone())))
                 .child(
@@ -3424,7 +3503,17 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).pb_2().child(t("Save video to…")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .pb_2()
+                            .child(div().flex_1().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Save video to…")))
+                            .child(icon_button("dlg-save-close", "x", cx).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            }))),
+                    )
                     .children(pls.into_iter().map(|pl| {
                         let contains = store::playlist_contains(pl.id, &v.id);
                         let v2 = v.clone();
@@ -3461,6 +3550,8 @@ impl AppView {
                                 .filter(|pl| pl.id != "LL" && favorite.is_none_or(|favorite| pl.id != favorite.id))
                                 .map(|pl| {
                                     let (pid, name, vid) = (pl.id.clone(), pl.title.clone(), v.id.clone());
+                                    let state = self.yt_saved.get(&(pid.clone(), vid.clone())).copied();
+                                    let (saved, pending) = state.unwrap_or((false, false));
                                     div()
                                         .id(SharedString::from(format!("dlg-yt-{}", pl.id)))
                                         .flex()
@@ -3471,16 +3562,40 @@ impl AppView {
                                         .rounded_md()
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.hover))
-                                        .child(icon("list-plus").text_color(p.text))
+                                        .child(icon(if pending { "loader" } else if saved { "square-check" } else { "square" }).text_color(p.text))
                                         .child(div().flex_1().text_sm().text_color(p.text).truncate().child(pl.title.clone()))
                                         .child(icon("list-video").size_4().text_color(p.text3))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if pending {
+                                                return;
+                                            }
+                                            // a second click removes it again, like youtube.com's checkboxes (#268)
+                                            let save = !saved;
+                                            let key = (pid.clone(), vid.clone());
+                                            this.yt_saved.insert(key.clone(), (saved, true));
+                                            cx.notify();
                                             let (pid, name, vid) = (pid.clone(), name.clone(), vid.clone());
-                                            cx.spawn(async move |_, cx| {
-                                                let res = blocking(move || crate::api::auth::add_to_playlist(&pid, &vid)).await;
-                                                cx.update(|cx| match res {
-                                                    Ok(()) => toast(cx, tf!("Saved to playlist “{0}”", name)),
-                                                    Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
+                                            cx.spawn(async move |this, cx| {
+                                                let res = blocking(move || {
+                                                    if save {
+                                                        crate::api::auth::add_to_playlist(&pid, &vid)
+                                                    } else {
+                                                        crate::api::auth::remove_many_from_playlist(&pid, &[vid])
+                                                    }
+                                                })
+                                                .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    match res {
+                                                        Ok(()) => {
+                                                            this.yt_saved.insert(key, (save, false));
+                                                            toast(cx, if save { tf!("Saved to playlist “{0}”", name) } else { tf!("Removed from {0}", name) });
+                                                        }
+                                                        Err(_) => {
+                                                            this.yt_saved.insert(key, (saved, false));
+                                                            toast(cx, t("Couldn't save to that YouTube playlist"));
+                                                        }
+                                                    }
+                                                    cx.notify();
                                                 });
                                             })
                                             .detach();
@@ -3691,6 +3806,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::APP_RENDERS, 1);
+        CONTROL_RECTS.with(|r| r.borrow_mut().0.clear());
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::perf::mark("first frame"));
@@ -3823,7 +3939,7 @@ impl Render for AppView {
             root = root.children(self.render_drawer(cx).map(deferred));
         }
         root = root.children(self.render_dl_panel(cx));
-        root = root.children(self.render_menu(cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)));
+        root = root.children(self.render_menu(cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
         root
     }
 }
@@ -3901,8 +4017,10 @@ pub fn restore_window(window: &mut Window) {
 fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
         .id(id)
+        .relative()
         .h(px(56.))
-        .window_control_area(WindowControlArea::Drag);
+        .window_control_area(WindowControlArea::Drag)
+        .child(control_rect(WindowControlArea::Drag));
     #[cfg(target_os = "linux")]
     let gap = gap.on_mouse_down(MouseButton::Left, |event, window, cx| {
         if event.click_count == 2 {
@@ -3926,8 +4044,10 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .justify_center()
             .w(px(46.))
             .h(px(56.))
+            .relative()
             .text_color(p.text)
             .window_control_area(area)
+            .child(control_rect(area))
             .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
             .when(!close, move |d| d.hover(move |s| s.bg(p.hover)))
             .child(icon(icon_name).size_4().text_color(p.text))
